@@ -38,6 +38,8 @@ _TASK_GUARD = asyncio.Lock()
 # Preserve durable running checkpoints only for cooperative Controller shutdown.
 # Explicit abort/disconnect cancellation keeps its existing terminal semantics.
 _SHUTDOWN_TASKS: set[asyncio.Task] = set()
+# Bound how long cooperative shutdown waits for cancelled generations.
+_GENERATION_SHUTDOWN_TIMEOUT_S = 2.5
 
 
 def _safe_model_error(error: Exception) -> str:
@@ -1422,7 +1424,10 @@ async def shutdown_generations() -> None:
     try:
         if tasks:
             with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=2.5)
+                await asyncio.wait_for(
+                    asyncio.gather(*tasks, return_exceptions=True),
+                    timeout=_GENERATION_SHUTDOWN_TIMEOUT_S,
+                )
     finally:
         await shutdown_subagent_tasks()
 

@@ -2198,3 +2198,102 @@ async def test_preserved_claimed_mutation_normal_result_cancels_ttl_timer(tmp_pa
     assert handles[0].cancelled()
     assert job_id not in manager.pending
     assert job_id not in manager.pending_machines
+
+
+def _lane_poll_payload(lane: str, poll_timeout_s: float = 1.0) -> dict:
+    return {
+        "protocol_version": remote.REMOTE_WORKER_POLL_PROTOCOL_VERSION,
+        "worker_version": remote.__version__,
+        "lane": lane,
+        "poll_timeout_s": poll_timeout_s,
+    }
+
+
+async def _never_disconnected() -> bool:
+    return False
+
+
+async def _lane_poll_manager(tmp_path, monkeypatch) -> tuple[remote.RemoteManager, remote.RemoteWorker]:
+    monkeypatch.setenv("LOCAL_SHELL_MCP_WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.setenv("LOCAL_SHELL_MCP_STATE_DIR", str(tmp_path / ".state"))
+    get_settings.cache_clear()
+    manager = remote.RemoteManager()
+    worker = remote.RemoteWorker(name="worker-a", token="token-a")
+    manager.workers[worker.name] = worker
+    manager.tokens[worker.token] = worker.name
+    return manager, worker
+
+
+@pytest.mark.asyncio
+async def test_concurrent_interactive_lanes_do_not_supersede_each_other(tmp_path, monkeypatch):
+    manager, worker = await _lane_poll_manager(tmp_path, monkeypatch)
+
+    polls = [
+        asyncio.create_task(
+            manager.poll(
+                worker.token,
+                _lane_poll_payload(remote.REMOTE_WORKER_INTERACTIVE_LANE),
+                is_disconnected=_never_disconnected,
+            )
+        )
+        for _ in range(remote.REMOTE_WORKER_INTERACTIVE_CONCURRENCY)
+    ]
+    await asyncio.sleep(0.1)
+    assert not any(poll.done() for poll in polls)
+
+    results = await asyncio.gather(*polls)
+    assert all(result["job"] is None and result["heartbeat"] for result in results)
+    assert not manager._active_poll_waiters
+
+
+@pytest.mark.asyncio
+async def test_reconnecting_worker_supersedes_stale_polls_beyond_lane_slots(tmp_path, monkeypatch):
+    manager, worker = await _lane_poll_manager(tmp_path, monkeypatch)
+    payload = _lane_poll_payload(remote.REMOTE_WORKER_INTERACTIVE_LANE)
+    # A worker that went offline without closing its sockets leaves polls that
+    # cannot observe the disconnect.
+    stale_polls = [
+        asyncio.create_task(manager.poll(worker.token, payload, is_disconnected=_never_disconnected))
+        for _ in range(remote.REMOTE_WORKER_INTERACTIVE_CONCURRENCY)
+    ]
+    await asyncio.sleep(0.1)
+
+    # The worker reconnects and opens its interactive lanes again. Each new lane
+    # may only retire one stale poll, and never a live one.
+    fresh_polls = [asyncio.create_task(manager.poll(worker.token, payload))]
+    superseded = await asyncio.wait_for(stale_polls[0], timeout=0.5)
+    assert superseded["job"] is None and superseded["heartbeat"]
+    assert not any(poll.done() for poll in stale_polls[1:])
+
+    fresh_polls += [asyncio.create_task(manager.poll(worker.token, payload)) for _ in range(3)]
+    for stale_poll in stale_polls[1:]:
+        result = await asyncio.wait_for(stale_poll, timeout=0.5)
+        assert result["job"] is None and result["heartbeat"]
+    await asyncio.sleep(0.1)
+    assert not any(poll.done() for poll in fresh_polls)
+
+    # Work offered after the reconnect must reach a live lane.
+    worker.queue.put_nowait({"id": "job-live", "tool": "run_command", "args": {}})
+    done, pending = await asyncio.wait(fresh_polls, timeout=1.0, return_when=asyncio.FIRST_COMPLETED)
+    assert len(done) == 1
+    assert next(iter(done)).result()["job"]["id"] == "job-live"
+    for poll in pending:
+        poll.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
+    assert not manager._active_poll_waiters
+
+
+@pytest.mark.asyncio
+async def test_transfer_lane_still_supersedes_its_previous_poll(tmp_path, monkeypatch):
+    manager, worker = await _lane_poll_manager(tmp_path, monkeypatch)
+    payload = _lane_poll_payload(remote.REMOTE_WORKER_TRANSFER_LANE)
+    stale_poll = asyncio.create_task(manager.poll(worker.token, payload, is_disconnected=_never_disconnected))
+    await asyncio.sleep(0.1)
+
+    fresh_poll = asyncio.create_task(manager.poll(worker.token, payload))
+    result = await asyncio.wait_for(stale_poll, timeout=0.5)
+    assert result["job"] is None and result["heartbeat"]
+    assert not fresh_poll.done()
+    fresh_poll.cancel()
+    await asyncio.gather(fresh_poll, return_exceptions=True)
+    assert not manager._active_poll_waiters

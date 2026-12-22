@@ -759,7 +759,7 @@ class RemoteManager:
         self._lock = asyncio.Lock()
         self._state_lock = threading.RLock()
         self._registry_loaded = False
-        self._active_poll_waiters: dict[int, asyncio.Future[None]] = {}
+        self._active_poll_waiters: dict[int, list[asyncio.Future[None]]] = {}
 
     def _registry_path(self) -> Path:
         return get_settings().state_dir / REMOTE_WORKER_REGISTRY_FILE_NAME
@@ -1407,11 +1407,27 @@ class RemoteManager:
         loop = asyncio.get_running_loop()
         poll_key = id(queue)
         poll_waiter: asyncio.Future[None] = loop.create_future()
+        # Each worker lane keeps one poll outstanding, so a queue holds at most
+        # one waiter per lane the worker runs. Legacy workers poll on a single
+        # lane, where a second waiter is a poll the worker abandoned when it
+        # reconnected; lane-aware workers only exceed their slots on a reconnect
+        # too. Retire the oldest poll in that case, and only then: retiring on
+        # every poll makes the concurrent interactive lanes abort each other
+        # and turns the long poll into a busy re-poll loop.
+        lane_slots = (
+            REMOTE_WORKER_INTERACTIVE_CONCURRENCY
+            if protocol_version >= REMOTE_WORKER_LANE_PROTOCOL_VERSION
+            and lane == REMOTE_WORKER_INTERACTIVE_LANE
+            else 1
+        )
         with self._state_lock:
-            prev_waiter = self._active_poll_waiters.get(poll_key)
-            self._active_poll_waiters[poll_key] = poll_waiter
-        if prev_waiter is not None and not prev_waiter.done():
-            prev_waiter.set_result(None)
+            waiters = self._active_poll_waiters.setdefault(poll_key, [])
+            waiters.append(poll_waiter)
+            stale_waiters = waiters[: max(0, len(waiters) - lane_slots)]
+            del waiters[: len(stale_waiters)]
+        for stale_waiter in stale_waiters:
+            if not stale_waiter.done():
+                stale_waiter.set_result(None)
         deadline = loop.time() + effective_poll_timeout_s
         controls_token = _POLL_WAIT_CONTROLS.set((poll_waiter, is_disconnected))
         try:
@@ -1469,8 +1485,12 @@ class RemoteManager:
         finally:
             _POLL_WAIT_CONTROLS.reset(controls_token)
             with self._state_lock:
-                if self._active_poll_waiters.get(poll_key) is poll_waiter:
-                    self._active_poll_waiters.pop(poll_key, None)
+                waiters = self._active_poll_waiters.get(poll_key)
+                if waiters is not None:
+                    with contextlib.suppress(ValueError):
+                        waiters.remove(poll_waiter)
+                    if not waiters:
+                        self._active_poll_waiters.pop(poll_key, None)
 
     async def heartbeat(self, token: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         worker = self._worker_by_token(token)

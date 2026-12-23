@@ -6,6 +6,7 @@ import contextlib
 import contextvars
 import hashlib
 import hmac
+import http.client
 import json
 import math
 import os
@@ -3925,23 +3926,122 @@ def _worker_post_json_with_curl(
     return _parse_worker_http_json(url, status_code, response_body)
 
 
-def _worker_post_json_with_urllib(
-    url: str, body: bytes, headers: dict[str, str], timeout: float | None = None
+_WORKER_HTTP_POOL_LOCK = threading.Lock()
+_WORKER_HTTP_POOL: dict[tuple[str, str, int], list[http.client.HTTPConnection]] = {}
+_WORKER_HTTP_POOL_MAX_IDLE = 8
+_WORKER_HTTP_MAX_REDIRECTS = 10
+
+
+def _worker_http_origin(url: str) -> tuple[str, str, int, str]:
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme
+    host = parsed.hostname or ""
+    port = parsed.port or (443 if scheme == "https" else 80)
+    target = parsed.path or "/"
+    if parsed.query:
+        target = f"{target}?{parsed.query}"
+    return scheme, host, port, target
+
+
+def _worker_url_has_env_proxy(url: str) -> bool:
+    scheme = urllib.parse.urlsplit(url).scheme
+    names = ("https_proxy", "HTTPS_PROXY") if scheme == "https" else ("http_proxy", "HTTP_PROXY")
+    return any(os.environ.get(name) for name in (*names, "all_proxy", "ALL_PROXY"))
+
+
+def _worker_http_open(
+    key: tuple[str, str, int], read_timeout: float | None, connect_timeout: float | None
+) -> tuple[http.client.HTTPConnection, bool]:
+    scheme, host, port = key
+    with _WORKER_HTTP_POOL_LOCK:
+        idle = _WORKER_HTTP_POOL.get(key)
+        while idle:
+            conn = idle.pop()
+            if conn.sock is None:
+                continue
+            try:
+                conn.sock.settimeout(read_timeout)
+            except OSError:
+                conn.close()
+                continue
+            return conn, True
+    cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+    conn = cls(host, port, timeout=connect_timeout)
+    conn.connect()
+    if conn.sock is not None:
+        conn.sock.settimeout(read_timeout)
+    return conn, False
+
+
+def _worker_http_release(key: tuple[str, str, int], conn: http.client.HTTPConnection) -> None:
+    with _WORKER_HTTP_POOL_LOCK:
+        idle = _WORKER_HTTP_POOL.setdefault(key, [])
+        if len(idle) < _WORKER_HTTP_POOL_MAX_IDLE:
+            idle.append(conn)
+            return
+    conn.close()
+
+
+def _worker_http_roundtrip(
+    url: str,
+    key: tuple[str, str, int],
+    target: str,
+    body: bytes,
+    headers: dict[str, str],
+    timeout: float | None,
+    connect_timeout: float | None,
+) -> tuple[int, str | None, bytes]:
+    for attempt in (0, 1):
+        conn: http.client.HTTPConnection | None = None
+        reused = False
+        try:
+            conn, reused = _worker_http_open(key, timeout, connect_timeout)
+            conn.request("POST", target, body=body, headers=headers)
+            response = conn.getresponse()
+            payload = response.read()
+            status = response.status
+            location = response.getheader("Location")
+            keep_alive = not response.will_close
+        except (http.client.HTTPException, OSError) as exc:
+            if conn is not None:
+                conn.close()
+            if reused and attempt == 0:
+                # The pool handed out a connection the server had already closed
+                # while idle; retry once on a fresh connection.
+                continue
+            if isinstance(exc, TimeoutError):
+                raise TimeoutError(f"worker HTTP POST {url} timed out") from exc
+            raise RuntimeError(
+                f"worker HTTP POST {url} failed: {type(exc).__name__}: {exc}"
+            ) from exc
+        if keep_alive:
+            _worker_http_release(key, conn)
+        else:
+            conn.close()
+        return status, location, payload
+    raise AssertionError("unreachable")
+
+
+def _worker_post_json_with_stdlib(
+    url: str,
+    body: bytes,
+    headers: dict[str, str],
+    timeout: float | None = None,
+    connect_timeout: float | None = _WORKER_CONNECT_TIMEOUT_S,
 ) -> dict[str, Any]:
-    request = urllib.request.Request(
-        url,
-        data=body,
-        headers={"Content-Type": "application/json", **headers},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:  # nosec B310  # URL validated by _worker_post_json.
-            response_body = response.read().decode("utf-8", errors="replace")
-            status_code = response.status
-    except urllib.error.HTTPError as exc:
-        response_body = exc.read().decode("utf-8", errors="replace")
-        return _parse_worker_http_json(url, exc.code, response_body)
-    return _parse_worker_http_json(url, status_code, response_body)
+    """POST over a pooled stdlib connection so polls reuse the TLS session."""
+    current = url
+    request_headers = {"Content-Type": "application/json", **headers}
+    for _ in range(_WORKER_HTTP_MAX_REDIRECTS + 1):
+        scheme, host, port, target = _worker_http_origin(current)
+        status, location, payload = _worker_http_roundtrip(
+            current, (scheme, host, port), target, body, request_headers, timeout, connect_timeout
+        )
+        if status in {301, 302, 303, 307, 308} and location:
+            current = urllib.parse.urljoin(current, location)
+            continue
+        return _parse_worker_http_json(current, status, payload.decode("utf-8", errors="replace"))
+    raise RuntimeError(f"worker HTTP POST {url} exceeded {_WORKER_HTTP_MAX_REDIRECTS} redirects")
 
 
 def _worker_post_json(
@@ -3956,11 +4056,14 @@ def _worker_post_json(
         raise ValueError("worker server URL must use absolute HTTP(S)")
     body = json.dumps(payload).encode("utf-8")
     request_headers = headers or {}
-    if shutil.which("curl"):
+    if (
+        getattr(_worker_request_context, "cancellation", None) is not None
+        or _worker_url_has_env_proxy(url)
+    ) and shutil.which("curl"):
+        # Killable result uploads and proxy-routed hosts keep the curl transport;
+        # every other poll or report reuses a pooled keep-alive connection.
         return _worker_post_json_with_curl(url, body, request_headers, timeout, connect_timeout)
-    if timeout is not None and parsed.path.endswith(f"{REMOTE_API_PREFIX}/poll"):
-        raise RuntimeError("curl is required for bounded worker poll requests")
-    return _worker_post_json_with_urllib(url, body, request_headers, timeout)
+    return _worker_post_json_with_stdlib(url, body, request_headers, timeout, connect_timeout)
 
 
 _WORKER_RETRY_INITIAL_DELAY_S = 1.0

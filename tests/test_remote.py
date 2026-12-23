@@ -1,13 +1,12 @@
 
 
 import asyncio
+import contextlib
 import ctypes
 import json
 import subprocess
 import sys
 import threading
-import urllib.error
-from io import BytesIO
 from types import SimpleNamespace
 
 import pytest
@@ -646,45 +645,162 @@ async def test_lane_upgrade_migrates_queued_transfer_jobs(tmp_path, monkeypatch)
     )
     await call
 
-def test_worker_post_json_uses_curl_and_parses_success(monkeypatch):
-    calls = []
+def _serve_worker_posts(handler_cls):
+    import http.server
 
-    def fake_run(command, *, input, capture_output, check, creationflags):  # noqa: A002
-        calls.append((command, input, check, creationflags))
-        assert capture_output is True
-        return subprocess.CompletedProcess(
-            command,
-            0,
-            stdout=b'{"ok": true, "data": {"registered": true}}\nLOCAL_SHELL_MCP_HTTP_STATUS:200',
-            stderr=b"",
-        )
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread
 
-    monkeypatch.setattr(remote.shutil, "which", lambda name: "/usr/bin/curl" if name == "curl" else None)
-    monkeypatch.setattr(remote.subprocess, "run", fake_run)
 
-    result = remote._worker_post_json(  # noqa: SLF001
-        "https://example.test/remote/register",
-        {"invite": "abc"},
-        {"Authorization": "Bearer token"},
-        30,
-    )
+def _close_worker_http_pool() -> None:
+    for idle in remote._WORKER_HTTP_POOL.values():  # noqa: SLF001
+        for conn in idle:
+            conn.close()
+    remote._WORKER_HTTP_POOL.clear()  # noqa: SLF001
 
-    assert result == {"ok": True, "data": {"registered": True}}
-    command, body, check, creationflags = calls[0]
-    assert command[:7] == [
-        "/usr/bin/curl",
-        "--connect-timeout",
-        "10",
-        "--max-time",
-        "30",
-        "-sS",
-        "-L",
-    ]
-    assert ["-H", "Authorization: Bearer token"] in [command[index : index + 2] for index in range(len(command) - 1)]
-    assert command[-1] == "https://example.test/remote/register"
-    assert body == b'{"invite": "abc"}'
-    assert check is False
-    assert creationflags == remote._worker_subprocess_creationflags()  # noqa: SLF001
+
+def test_worker_post_json_reuses_one_keepalive_connection(monkeypatch):
+    import http.server
+
+    connections = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def setup(self):
+            connections.append(self.client_address)
+            super().setup()
+
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(length)
+            body = b'{"ok": true, "data": {"registered": true}}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server, thread = _serve_worker_posts(Handler)
+    monkeypatch.setattr(remote, "_WORKER_HTTP_POOL", {})
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/remote/poll"
+        first = remote._worker_post_json(url, {"n": 1}, {"Authorization": "Bearer token"}, 5)  # noqa: SLF001
+        second = remote._worker_post_json(url, {"n": 2}, {"Authorization": "Bearer token"}, 5)  # noqa: SLF001
+    finally:
+        _close_worker_http_pool()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    assert first == second == {"ok": True, "data": {"registered": True}}
+    assert len(connections) == 1
+
+
+def test_worker_post_json_handles_timeouts_errors_and_redirects_without_curl(monkeypatch):
+    import http.server
+    import time as time_module
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(length)
+            if self.path == "/slow":
+                time_module.sleep(0.5)
+                body = b'{"ok": true, "data": {}}'
+                self.send_response(200)
+            elif self.path == "/denied":
+                body = b"<html>Cloudflare 1010</html>"
+                self.send_response(403)
+            elif self.path == "/moved":
+                self.send_response(307)
+                self.send_header("Location", "/final")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            else:
+                body = b'{"ok": true, "data": {"path": "/final"}}'
+                self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            with contextlib.suppress(OSError):
+                self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server, thread = _serve_worker_posts(Handler)
+    monkeypatch.setattr(remote, "_WORKER_HTTP_POOL", {})
+    monkeypatch.setattr(remote.shutil, "which", lambda name: None)
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        with pytest.raises(TimeoutError, match="timed out"):
+            remote._worker_post_json(f"{base}/slow", {}, {}, 0.2)  # noqa: SLF001
+        with pytest.raises(RuntimeError, match="failed with 403: <html>Cloudflare 1010</html>"):
+            remote._worker_post_json(f"{base}/denied", {}, {}, 5)  # noqa: SLF001
+        assert remote._worker_post_json(f"{base}/moved", {"a": 1}, {}, 5) == {  # noqa: SLF001
+            "ok": True, "data": {"path": "/final"},
+        }
+    finally:
+        _close_worker_http_pool()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_worker_post_json_retries_after_a_stale_pooled_connection(monkeypatch):
+    import http.server
+    import socket
+
+    connections = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def setup(self):
+            connections.append(self.client_address)
+            super().setup()
+
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(length)
+            body = b'{"ok": true, "data": {"pong": true}}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server, thread = _serve_worker_posts(Handler)
+    monkeypatch.setattr(remote, "_WORKER_HTTP_POOL", {})
+    url = f"http://127.0.0.1:{server.server_address[1]}/remote/poll"
+    try:
+        first = remote._worker_post_json(url, {}, {}, 5)  # noqa: SLF001
+        pooled = [conn for idle in remote._WORKER_HTTP_POOL.values() for conn in idle]  # noqa: SLF001
+        assert len(pooled) == 1
+        # The server drops the idle connection without the client knowing.
+        pooled[0].sock.shutdown(socket.SHUT_RDWR)
+
+        second = remote._worker_post_json(url, {}, {}, 5)  # noqa: SLF001
+    finally:
+        _close_worker_http_pool()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    assert first == second == {"ok": True, "data": {"pong": True}}
+    assert len(connections) == 2
 
 
 @pytest.mark.asyncio
@@ -748,78 +864,15 @@ def test_worker_post_json_curl_reports_non_2xx_body(monkeypatch):
     monkeypatch.setattr(remote.subprocess, "run", fake_run)
 
     with pytest.raises(RuntimeError, match="failed with 403: <html>Cloudflare 1010</html>"):
-        remote._worker_post_json("https://example.test/remote/register", {"invite": "abc"})  # noqa: SLF001
+        remote._worker_post_json_with_curl(  # noqa: SLF001
+            "https://example.test/remote/register", b'{"invite": "abc"}', {}, None,
+        )
 
 
 def test_worker_curl_subprocess_hides_windows_console(monkeypatch):
     monkeypatch.setattr(remote, "os", SimpleNamespace(name="nt"))
     monkeypatch.setattr(remote.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
     assert remote._worker_subprocess_creationflags() == 0x08000000  # noqa: SLF001
-
-
-def test_worker_post_json_falls_back_to_urllib_when_curl_unavailable(monkeypatch):
-    class FakeResponse:
-        status = 200
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, exc_type, exc, tb):  # noqa: ANN001
-            return False
-
-        def read(self):
-            return b'{"ok": true, "data": {"heartbeat": true}}'
-
-    captured = {}
-
-    def fake_urlopen(request, timeout=None):  # noqa: ANN001
-        captured["request"] = request
-        captured["timeout"] = timeout
-        return FakeResponse()
-
-    monkeypatch.setattr(remote.shutil, "which", lambda name: None)
-    monkeypatch.setattr(remote.urllib.request, "urlopen", fake_urlopen)
-
-    result = remote._worker_post_json(  # noqa: SLF001
-        "https://example.test/remote/heartbeat",
-        {},
-        {"Authorization": "Bearer token"},
-        12,
-    )
-
-    assert result == {"ok": True, "data": {"heartbeat": True}}
-    assert captured["timeout"] == 12
-    assert captured["request"].headers["Authorization"] == "Bearer token"
-    assert captured["request"].data == b"{}"
-
-
-def test_worker_post_json_requires_curl_for_bounded_poll(monkeypatch):
-    monkeypatch.setattr(remote.shutil, "which", lambda name: None)
-
-    with pytest.raises(RuntimeError, match="curl is required"):
-        remote._worker_post_json(  # noqa: SLF001
-            "https://example.test/remote/poll",
-            {},
-            {"Authorization": "Bearer token"},
-            35,
-        )
-
-
-def test_worker_post_json_urllib_reports_non_2xx_body(monkeypatch):
-    def fake_urlopen(request, timeout=None):  # noqa: ANN001, ARG001
-        raise urllib.error.HTTPError(
-            request.full_url,
-            403,
-            "Forbidden",
-            hdrs={},
-            fp=BytesIO(b"<html>Cloudflare 1010</html>"),
-        )
-
-    monkeypatch.setattr(remote.shutil, "which", lambda name: None)
-    monkeypatch.setattr(remote.urllib.request, "urlopen", fake_urlopen)
-
-    with pytest.raises(RuntimeError, match="failed with 403: <html>Cloudflare 1010</html>"):
-        remote._worker_post_json("https://example.test/remote/result", {"job_id": "job_1"})  # noqa: SLF001
 
 
 def test_worker_poll_request_timeout_uses_only_advertised_values():
